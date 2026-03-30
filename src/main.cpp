@@ -1,47 +1,61 @@
-#include <cstdlib>
-#include <exception>
+#include "csv_io.hpp"
+#include "simplifier.hpp"
 #include <iostream>
 #include <string>
-
-#include "csv_io.hpp"
-#include "geometry.hpp"
-#include "simplifier.hpp"
+#include <cstdlib>
+#include <iomanip>
 
 int main(int argc, char* argv[]) {
-    try {
-        // The assignment requires exactly two arguments after the program name.
-        if (argc != 3) {
-            std::cerr << "Usage: ./simplify <input_file.csv> <target_vertices>\n";
-            return EXIT_FAILURE;
-        }
-
-        const std::string input_path = argv[1];
-        const long long parsed_target = std::stoll(argv[2]);
-        if (parsed_target < 0) {
-            throw std::runtime_error("target_vertices must be non-negative.");
-        }
-
-        // Parse and validate the input before running any simplification logic.
-        const apsc::Polygon polygon = apsc::read_polygon_csv(input_path);
-        if (!apsc::polygon_topology_is_valid(polygon)) {
-            throw std::runtime_error("Input polygon failed basic topology validation.");
-        }
-
-        // Run the simplifier and print exactly the stdout format from the brief.
-        const apsc::Simplifier simplifier;
-        const apsc::SimplificationResult result =
-            simplifier.simplify(polygon, static_cast<std::size_t>(parsed_target));
-
-        apsc::write_polygon_csv(
-            std::cout,
-            result.polygon,
-            result.input_area,
-            result.output_area,
-            result.areal_displacement);
-    } catch (const std::exception& exception) {
-        std::cerr << "Error: " << exception.what() << '\n';
-        return EXIT_FAILURE;
+    // Parse command line arguments
+    if (argc != 3) {
+        std::cerr << "Usage: " << argv[0] << " <input_file.csv> <target_vertices>\n";
+        return 1;
     }
 
-    return EXIT_SUCCESS;
+    std::string input_file = argv[1];
+    std::size_t target_vertices = static_cast<std::size_t>(std::stoul(argv[2]));
+
+    // Read input polygon
+    apsc::Polygon input_polygon;
+    try {
+        input_polygon = apsc::read_polygon_csv(input_file);
+    }
+    catch (const std::exception& e) {
+        std::cerr << "Error reading input file: " << e.what() << "\n";
+        return 1;
+    }
+
+    // Validate input topology
+    if (!apsc::polygon_topology_is_valid(input_polygon)) {
+        std::cerr << "Warning: Input polygon topology is invalid\n";
+    }
+
+    // Create simplifier with advanced features enabled
+    apsc::Simplifier simplifier;
+
+    // Optional: Configure advanced features via environment variables
+    if (const char* env = std::getenv("APSC_LOOKAHEAD")) {
+        simplifier.enable_lookahead(std::stoi(env) != 0);
+    }
+    if (const char* env = std::getenv("APSC_REFINEMENT")) {
+        simplifier.enable_refinement(std::stoi(env) != 0);
+    }
+    if (const char* env = std::getenv("APSC_IMPORTANCE_WEIGHT")) {
+        simplifier.set_vertex_importance_weight(std::stod(env));
+    }
+
+    // Simplify the polygon
+    apsc::SimplificationResult result = simplifier.simplify(input_polygon, target_vertices);
+
+    // Validate output topology
+    if (!apsc::polygon_topology_is_valid(result.polygon)) {
+        std::cerr << "Warning: Output polygon topology is invalid\n";
+    }
+
+    // Write output to stdout (exact format required)
+    apsc::write_polygon_csv(std::cout, result.polygon,
+        result.input_area, result.output_area,
+        result.areal_displacement);
+
+    return 0;
 }

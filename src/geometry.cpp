@@ -1,206 +1,222 @@
+#pragma once
+
+#include <cstddef>
+#include <functional>
+#include <list>
+#include <optional>
+#include <queue>
+#include <vector>
+#include <unordered_map>
+#include <memory>
+#include <chrono>
+
 #include "geometry.hpp"
 
-#include <algorithm>
-#include <cmath>
-
 namespace apsc {
-namespace {
 
-// Small tolerance for floating-point comparisons in geometry predicates.
-constexpr double kEpsilon = 1e-9;
+    // Forward declaration for spatial index
+    class SpatialGridIndex;
 
-// 2D cross product of AB and AC. The sign tells us the turn direction.
-double cross(const Point& a, const Point& b, const Point& c) {
-    return (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x);
-}
+    struct RingNode {
+        Point point;
+        int   ring_id{};
+        int   node_id{};   // stable ID assigned at load time; used for staleness checks
+        int   generation{}; // bumped each time this node is touched; invalidates old candidates
+    };
 
-bool nearly_equal(double lhs, double rhs) {
-    return std::abs(lhs - rhs) <= kEpsilon;
-}
+    using RingList = std::list<RingNode>;
+    using RingIter = RingList::iterator;
+    using WorkingRings = std::vector<RingList>;
 
-// Checks whether p lies on the closed line segment a-b, including endpoints.
-bool on_segment(const Point& a, const Point& b, const Point& p) {
-    return std::min(a.x, b.x) - kEpsilon <= p.x && p.x <= std::max(a.x, b.x) + kEpsilon &&
-           std::min(a.y, b.y) - kEpsilon <= p.y && p.y <= std::max(a.y, b.y) + kEpsilon &&
-           nearly_equal(cross(a, b, p), 0.0);
-}
+    // One possible APSC collapse for a 4-vertex window A -> B -> C -> D.
+    struct CollapseCandidate {
+        int      ring_id{};
+        int      node_id_a{};              // stable id of node A; used for staleness check
+        int      generation_a{};           // generation of A when candidate was computed
+        Point    replacement_point{};      // E: the area-preserving replacement vertex
+        double   estimated_areal_displacement{};
 
-// General segment intersection test used by both ring simplicity and ring-ring checks.
-bool segments_intersect(const Segment& first, const Segment& second) {
-    const double d1 = cross(first.a, first.b, second.a);
-    const double d2 = cross(first.a, first.b, second.b);
-    const double d3 = cross(second.a, second.b, first.a);
-    const double d4 = cross(second.a, second.b, first.b);
+        // For enhanced look-ahead scoring
+        double   look_ahead_score{};
+        int      preserved_vertices_quality{};
+    };
 
-    const bool proper_cross = ((d1 > kEpsilon && d2 < -kEpsilon) || (d1 < -kEpsilon && d2 > kEpsilon)) &&
-                              ((d3 > kEpsilon && d4 < -kEpsilon) || (d3 < -kEpsilon && d4 > kEpsilon));
-    if (proper_cross) {
-        return true;
-    }
-
-    return (nearly_equal(d1, 0.0) && on_segment(first.a, first.b, second.a)) ||
-           (nearly_equal(d2, 0.0) && on_segment(first.a, first.b, second.b)) ||
-           (nearly_equal(d3, 0.0) && on_segment(second.a, second.b, first.a)) ||
-           (nearly_equal(d4, 0.0) && on_segment(second.a, second.b, first.b));
-}
-
-// Standard ray-casting point-in-polygon test for one ring.
-bool point_in_ring(const Ring& ring, const Point& point) {
-    bool inside = false;
-    const std::size_t count = ring.vertices.size();
-    for (std::size_t i = 0, j = count - 1; i < count; j = i++) {
-        const Point& a = ring.vertices[i];
-        const Point& b = ring.vertices[j];
-
-        if (on_segment(a, b, point)) {
-            return true;
+    // Min-heap keyed by areal displacement.
+    struct CandidateCmp {
+        bool operator()(const CollapseCandidate& lhs, const CollapseCandidate& rhs) const {
+            // Primary key: displacement (lower is better)
+            if (std::abs(lhs.estimated_areal_displacement - rhs.estimated_areal_displacement) > 1e-9) {
+                return lhs.estimated_areal_displacement > rhs.estimated_areal_displacement;
+            }
+            // Secondary key: look-ahead score (higher is better for future collapses)
+            return lhs.look_ahead_score < rhs.look_ahead_score;
         }
+    };
+    using CandidateQueue = std::priority_queue<CollapseCandidate,
+        std::vector<CollapseCandidate>,
+        CandidateCmp>;
 
-        const bool crosses = ((a.y > point.y) != (b.y > point.y)) &&
-                             (point.x < (b.x - a.x) * (point.y - a.y) / (b.y - a.y + kEpsilon) + a.x);
-        if (crosses) {
-            inside = !inside;
-        }
-    }
-    return inside;
-}
+    // Performance metrics for reporting
+    struct PerformanceMetrics {
+        std::size_t total_candidates_evaluated{};
+        std::size_t topology_checks_performed{};
+        std::size_t cache_hits{};
+        double total_runtime_seconds{};
+        double avg_candidate_time_ms{};
+        double avg_topology_check_time_ms{};
+    };
 
-// Brute-force ring intersection check. This is acceptable for the starter project and
-// can later be replaced by a spatial index for better asymptotic performance.
-bool rings_intersect(const Ring& lhs, const Ring& rhs) {
-    for (std::size_t i = 0; i < lhs.vertices.size(); ++i) {
-        const Segment lhs_edge {
-            lhs.vertices[i],
-            lhs.vertices[(i + 1) % lhs.vertices.size()],
+    // Bundles the final polygon together with the report values printed to stdout.
+    struct SimplificationResult {
+        Polygon     polygon;
+        double      input_area{};
+        double      output_area{};
+        double      areal_displacement{};
+        std::size_t seeded_candidate_windows{};
+        std::size_t successful_collapses{};
+        PerformanceMetrics metrics{};
+    };
+
+    // ---------------------------------------------------------------------------
+    // Simplifier
+    // ---------------------------------------------------------------------------
+    class Simplifier {
+    public:
+        Simplifier();
+        ~Simplifier();
+
+        // Entry point for the simplification pipeline.
+        [[nodiscard]] SimplificationResult simplify(
+            const Polygon& input,
+            std::size_t    target_vertices) const;
+
+        // Enable/disable advanced features for testing
+        void enable_lookahead(bool enable) { use_lookahead_ = enable; }
+        void enable_refinement(bool enable) { use_refinement_ = enable; }
+        void set_vertex_importance_weight(double weight) { importance_weight_ = weight; }
+
+    private:
+        // Cyclic iteration helpers.
+        static RingIter next_cyclic(RingList& ring, RingIter it);
+        static RingIter prev_cyclic(RingList& ring, RingIter it);
+
+        // Convert a finished RingList back to a plain Ring for output.
+        static Ring ring_list_to_ring(const RingList& ring_list, int ring_id);
+
+        // Compute the area-preserving E and cost for one 4-node window starting at iter_a.
+        // Returns nullopt for degenerate windows (ring too small, A==D, collinear, etc.).
+        [[nodiscard]] std::optional<CollapseCandidate> compute_candidate(
+            RingList& ring,
+            RingIter  iter_a,
+            int       ring_id) const;
+
+        // Enhanced version with look-ahead and vertex importance
+        [[nodiscard]] std::optional<CollapseCandidate> compute_candidate_enhanced(
+            RingList& ring,
+            RingIter  iter_a,
+            int       ring_id,
+            bool      with_lookahead = true) const;
+
+        // True iff the collapse keeps all rings simple and non-intersecting.
+        [[nodiscard]] bool candidate_is_topology_safe(
+            const WorkingRings& rings,
+            int                 ring_id,
+            RingIter            iter_a,
+            const Point& replacement_point,
+            SpatialGridIndex& spatial_index) const;
+
+        // Seed the priority queue from every 4-node window in every ring.
+        [[nodiscard]] CandidateQueue build_initial_queue(WorkingRings& rings) const;
+
+        // After a collapse, push fresh candidates for the affected neighbourhood.
+        void push_neighbourhood_candidates(
+            RingList& ring,
+            RingIter        iter_e,
+            int             ring_id,
+            CandidateQueue& queue,
+            SpatialGridIndex& spatial_index) const;
+
+        // Apply a collapse and update data structures
+        bool apply_collapse(
+            WorkingRings& rings,
+            const CollapseCandidate& candidate,
+            SpatialGridIndex& spatial_index) const;
+
+        // Enhanced local refinement after main simplification
+        void local_refinement_pass(WorkingRings& rings, SpatialGridIndex& spatial_index) const;
+
+        // Compute vertex importance for better quality preservation
+        double compute_vertex_importance(const RingList& ring, RingIter it) const;
+
+        // Estimate future collapse potential (look-ahead)
+        double estimate_future_collapse_potential(const RingList& ring, RingIter iter_a, const Point& E) const;
+
+        // Geometric helper functions
+        static Point compute_area_preserving_E(const Point& A, const Point& B,
+            const Point& C, const Point& D);
+        static double compute_areal_displacement(const Point& A, const Point& B,
+            const Point& C, const Point& D,
+            const Point& E);
+        static double triangle_area(const Point& A, const Point& B, const Point& C);
+        static bool is_nearly_degenerate(const Point& A, const Point& B,
+            const Point& C, const Point& D, double epsilon = 1e-9);
+
+        // Advanced features flags
+        mutable bool use_lookahead_{ true };
+        mutable bool use_refinement_{ true };
+        mutable double importance_weight_{ 0.3 };  // Weight for look-ahead vs immediate
+
+        // Performance tracking
+        mutable PerformanceMetrics metrics_;
+    };
+
+    // ---------------------------------------------------------------------------
+    // Spatial Grid Index for fast intersection queries
+    // ---------------------------------------------------------------------------
+    class SpatialGridIndex {
+    public:
+        SpatialGridIndex(double cell_size = 0.1);
+        ~SpatialGridIndex();
+
+        void clear();
+
+        // Insert a segment with its iterator
+        void insert_segment(const Segment& s, RingIter it, int ring_id);
+
+        // Remove a segment
+        void remove_segment(const Segment& s, int ring_id);
+
+        // Update a segment (remove then insert)
+        void update_segment(const Segment& old_s, const Segment& new_s, RingIter it, int ring_id);
+
+        // Query segments that might intersect with given segment
+        std::vector<std::pair<Segment, RingIter>> query_intersecting_segments(
+            const Segment& s, int exclude_ring_id, RingIter exclude_iter) const;
+
+        // Check if a new segment would cause any intersection
+        bool would_cause_intersection(const Segment& new_seg, int ring_id,
+            RingIter exclude_iter) const;
+
+        // Check if a point is inside any hole (for topology validation)
+        bool point_inside_any_ring(const Point& p, int exclude_ring_id) const;
+
+        // Statistics
+        size_t total_segments() const { return segment_count_; }
+
+    private:
+        struct Cell {
+            std::vector<std::pair<Segment, RingIter>> segments;
+            std::vector<int> ring_ids;
         };
 
-        for (std::size_t j = 0; j < rhs.vertices.size(); ++j) {
-            const Segment rhs_edge {
-                rhs.vertices[j],
-                rhs.vertices[(j + 1) % rhs.vertices.size()],
-            };
+        std::unordered_map<size_t, Cell> grid_;
+        double cell_size_;
+        size_t segment_count_{ 0 };
 
-            if (segments_intersect(lhs_edge, rhs_edge)) {
-                return true;
-            }
-        }
-    }
-    return false;
-}
-
-}  // namespace
-
-std::size_t Polygon::total_vertices() const {
-    std::size_t total = 0;
-    for (const Ring& ring : rings) {
-        total += ring.vertices.size();
-    }
-    return total;
-}
-
-double signed_area(const Ring& ring) {
-    if (ring.vertices.size() < 3) {
-        return 0.0;
-    }
-
-    // Shoelace formula over a closed ring, where the last edge wraps to vertex 0.
-    double area = 0.0;
-    for (std::size_t i = 0; i < ring.vertices.size(); ++i) {
-        const Point& current = ring.vertices[i];
-        const Point& next = ring.vertices[(i + 1) % ring.vertices.size()];
-        area += current.x * next.y - next.x * current.y;
-    }
-    return 0.5 * area;
-}
-
-double total_signed_area(const Polygon& polygon) {
-    double area = 0.0;
-    for (const Ring& ring : polygon.rings) {
-        area += signed_area(ring);
-    }
-    return area;
-}
-
-bool is_counter_clockwise(const Ring& ring) {
-    return signed_area(ring) > 0.0;
-}
-
-bool is_clockwise(const Ring& ring) {
-    return signed_area(ring) < 0.0;
-}
-
-bool ring_is_simple(const Ring& ring) {
-    const std::size_t count = ring.vertices.size();
-    if (count < 3) {
-        return false;
-    }
-
-    // Every edge is compared against non-adjacent edges only. Adjacent edges share a
-    // vertex in any valid polygon and are therefore skipped.
-    for (std::size_t i = 0; i < count; ++i) {
-        const Segment first {
-            ring.vertices[i],
-            ring.vertices[(i + 1) % count],
-        };
-
-        for (std::size_t j = i + 1; j < count; ++j) {
-            const bool share_endpoint =
-                i == j || (i + 1) % count == j || i == (j + 1) % count;
-            if (share_endpoint) {
-                continue;
-            }
-
-            const Segment second {
-                ring.vertices[j],
-                ring.vertices[(j + 1) % count],
-            };
-
-            if (segments_intersect(first, second)) {
-                return false;
-            }
-        }
-    }
-    return true;
-}
-
-bool polygon_topology_is_valid(const Polygon& polygon) {
-    if (polygon.rings.empty()) {
-        return false;
-    }
-
-    // First verify each ring individually.
-    for (std::size_t i = 0; i < polygon.rings.size(); ++i) {
-        const Ring& ring = polygon.rings[i];
-        if (!ring_is_simple(ring)) {
-            return false;
-        }
-
-        if (i == 0 && !is_counter_clockwise(ring)) {
-            return false;
-        }
-        if (i > 0 && !is_clockwise(ring)) {
-            return false;
-        }
-    }
-
-    // Then verify that every hole lies inside the exterior ring.
-    const Ring& exterior = polygon.rings.front();
-    for (std::size_t i = 1; i < polygon.rings.size(); ++i) {
-        if (!point_in_ring(exterior, polygon.rings[i].vertices.front())) {
-            return false;
-        }
-    }
-
-    // Finally ensure no two distinct rings intersect each other.
-    for (std::size_t i = 0; i < polygon.rings.size(); ++i) {
-        for (std::size_t j = i + 1; j < polygon.rings.size(); ++j) {
-            if (rings_intersect(polygon.rings[i], polygon.rings[j])) {
-                return false;
-            }
-        }
-    }
-
-    return true;
-}
+        size_t hash_cell(int x, int y) const;
+        void get_cell_coords(const Point& p, int& x, int& y) const;
+        std::vector<size_t> get_covering_cells(const Segment& s) const;
+        bool segments_intersect(const Segment& s1, const Segment& s2) const;
+    };
 
 }  // namespace apsc

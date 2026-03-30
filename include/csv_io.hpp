@@ -1,21 +1,61 @@
-#pragma once
-
-#include <iosfwd>
+#include "csv_io.hpp"
+#include "simplifier.hpp"
+#include <iostream>
 #include <string>
+#include <cstdlib>
+#include <iomanip>
 
-#include "geometry.hpp"
+int main(int argc, char* argv[]) {
+    // Parse command line arguments
+    if (argc != 3) {
+        std::cerr << "Usage: " << argv[0] << " <input_file.csv> <target_vertices>\n";
+        return 1;
+    }
 
-namespace apsc {
+    std::string input_file = argv[1];
+    std::size_t target_vertices = static_cast<std::size_t>(std::stoul(argv[2]));
 
-// Reads the assignment CSV format into the in-memory polygon representation.
-Polygon read_polygon_csv(const std::string& path);
+    // Read input polygon
+    apsc::Polygon input_polygon;
+    try {
+        input_polygon = apsc::read_polygon_csv(input_file);
+    }
+    catch (const std::exception& e) {
+        std::cerr << "Error reading input file: " << e.what() << "\n";
+        return 1;
+    }
 
-// Writes the exact output format required by the assignment specification.
-void write_polygon_csv(
-    std::ostream& out,
-    const Polygon& polygon,
-    double input_area,
-    double output_area,
-    double areal_displacement);
+    // Validate input topology
+    if (!apsc::polygon_topology_is_valid(input_polygon)) {
+        std::cerr << "Warning: Input polygon topology is invalid\n";
+    }
 
-}  // namespace apsc
+    // Create simplifier with advanced features enabled
+    apsc::Simplifier simplifier;
+
+    // Optional: Configure advanced features via environment variables
+    if (const char* env = std::getenv("APSC_LOOKAHEAD")) {
+        simplifier.enable_lookahead(std::stoi(env) != 0);
+    }
+    if (const char* env = std::getenv("APSC_REFINEMENT")) {
+        simplifier.enable_refinement(std::stoi(env) != 0);
+    }
+    if (const char* env = std::getenv("APSC_IMPORTANCE_WEIGHT")) {
+        simplifier.set_vertex_importance_weight(std::stod(env));
+    }
+
+    // Simplify the polygon
+    apsc::SimplificationResult result = simplifier.simplify(input_polygon, target_vertices);
+
+    // Validate output topology
+    if (!apsc::polygon_topology_is_valid(result.polygon)) {
+        std::cerr << "Warning: Output polygon topology is invalid\n";
+    }
+
+    // Write output to stdout (exact format required)
+    apsc::write_polygon_csv(std::cout, result.polygon,
+        result.input_area, result.output_area,
+        result.areal_displacement);
+
+    return 0;
+}
